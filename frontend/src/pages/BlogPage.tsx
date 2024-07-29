@@ -3,7 +3,7 @@
 // license that can be found in the LICENSE file
 
 // react
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 
 // chakra-ui
@@ -22,7 +22,35 @@ const BlogPage: React.FC = () => {
     const [blogPosts, setBlogPosts] = useState<
         { id: string; title: string; created_at: string; author: string }[]
     >([]);
-    const [postCount, setPostCount] = useState(0);
+
+    const fetchBlogPosts = useCallback(async () => {
+        try {
+            const countResponse = await fetch(getURL("/blog-count"));
+            const newCount = await countResponse.json();
+            
+            const cachedCount = localStorage.getItem('blogPagePostCount');
+            
+            if (!cachedCount || newCount !== parseInt(cachedCount, 10)) {
+                const postsResponse = await fetch(getURL("/latest-blogs?limit=5"));
+                const newPosts = await postsResponse.json();
+                
+                setBlogPosts(newPosts);
+                localStorage.setItem('blogPageBlogPosts', JSON.stringify(newPosts));
+                localStorage.setItem('blogPagePostCount', newCount.toString());
+            } else {
+                const cachedPosts = localStorage.getItem('blogPageBlogPosts');
+                if (cachedPosts) {
+                    setBlogPosts(JSON.parse(cachedPosts));
+                }
+            }
+        } catch (error) {
+            console.error("Error fetching blog data:", error);
+        }
+    }, []);
+
+    useEffect(() => {
+        fetchBlogPosts();
+    }, [fetchBlogPosts]);
 
     const handleLogin = () => {
         setIsLoggedIn(true);
@@ -34,58 +62,43 @@ const BlogPage: React.FC = () => {
         setIsLoggedIn(false);
     };
 
-    const fetchBlogPosts = async () => {
-        const response = await fetch(getURL("/latest-blogs?limit=5"));
-        const data = await response.json();
-        setBlogPosts(data);
-        localStorage.setItem('blogPosts', JSON.stringify(data));
-        localStorage.setItem('postCount', data.length.toString());
-    };
-
-    const fetchPostCount = async () => {
-        const response = await fetch(getURL("/blog-count"));
-        const count = await response.json();
-        setPostCount(count);
-    };
-
-    useEffect(() => {
-        const cachedBlogPosts = localStorage.getItem('blogPosts');
-        const cachedPostCount = localStorage.getItem('postCount');
-
-        if (cachedBlogPosts && cachedPostCount) {
-            setBlogPosts(JSON.parse(cachedBlogPosts));
-            fetchPostCount().then(() => {
-                if (postCount != parseInt(cachedPostCount, 10)) {
-                    fetchBlogPosts();
-                }
-            });
-        } else {
-            fetchBlogPosts();
-        }
-    }, [postCount]);
-
     const handleNewPost = () => {
         fetchBlogPosts();
     };
 
     return (
-        <Box bg="black" color="white" minHeight="83vh" position="relative" overflow="hidden">
+        <Box bg="black" color="white" minHeight="83vh" display="flex" flexDirection="column" alignItems="center" position="relative">
             <BlogBackground />
-            <Box 
+            
+            <Flex 
                 position="absolute" 
-                top="20%" 
-                left="50%" 
-                transform="translate(-50%, -20%)" 
+                top="5vh" 
+                right="10%" 
+                zIndex="2"
+                gap="1rem"
+            >
+                {isLoggedIn ? (
+                    <>
+                        <MakePost onPost={handleNewPost} />
+                        <Button onClick={handleLogout}>Logout</Button>
+                    </>
+                ) : (
+                    <Login onLogin={handleLogin} />
+                )}
+            </Flex>
+
+            <Flex 
+                direction="column" 
+                align="center" 
+                mt="15vh" 
                 width="80%" 
-                height="270px"  // Fixed height to accommodate 5 links
+                maxWidth="800px" 
+                zIndex="1" 
+                p="1rem" 
+                pt="2rem" 
+                overflowY="auto" 
                 border="2px solid darkgrey"
-                display="flex"
-                justifyContent="flex-start"
-                alignItems="center"
-                zIndex="1"
-                p="1rem"
-                pt="2rem"
-                overflowY="auto"  // Ensure overflow content can be scrolled
+                bg="rgba(0, 0, 0, 0.7)"
             >
                 <VStack spacing="1rem" align="flex-start" width="100%">
                     {blogPosts.map(post => (
@@ -97,17 +110,7 @@ const BlogPage: React.FC = () => {
                         </Link>
                     ))}
                 </VStack>
-            </Box>
-            {isLoggedIn ? (
-                <Box position="absolute" top="1rem" right="1rem" zIndex="2" display="flex" gap="1rem">
-                    <MakePost onPost={handleNewPost} />
-                    <Button onClick={handleLogout}>
-                        Logout
-                    </Button>
-                </Box>
-            ) : (
-                <Login onLogin={handleLogin} />
-            )}
+            </Flex>
         </Box>
     );
 };
