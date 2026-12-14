@@ -18,7 +18,11 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from gnupg import GPG
 
 from config import ENVIRONMENT, BACKUP_LOGS_DIR
-from database import get_envs
+from database import (
+    func_cleanup_expired_webauthn_challenges,
+    get_db,
+    get_envs,
+)
 from maintenance import (
     BackupBusyError,
     MaintenanceBusyError,
@@ -263,26 +267,56 @@ def perform_backup_scheduled() -> None:
     except Exception:
         logger.error("Scheduled database backup failed")
 
+
+def perform_webauthn_challenge_cleanup_scheduled() -> None:
+    """Remove expired WebAuthn challenges independently of request traffic."""
+    try:
+        with database_activity_window():
+            if is_maintenance_active():
+                raise MaintenanceBusyError("Database maintenance is in progress")
+
+            db = next(get_db())
+            try:
+                deleted = func_cleanup_expired_webauthn_challenges(db)
+                if deleted:
+                    logger.info(f"Removed {deleted} expired WebAuthn challenges")
+            except Exception:
+                db.rollback()
+                raise
+            finally:
+                db.close()
+    except MaintenanceBusyError:
+        logger.info("Skipping WebAuthn challenge cleanup during database maintenance")
+    except Exception:
+        logger.exception("Scheduled WebAuthn challenge cleanup failed")
+
 def start_scheduler():
     try:
-        ENCRYPTION_KEY, SMTP_SERVER, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, FROM_EMAIL, TO_EMAIL, enable_emails = get_envs()
-        if not enable_emails:
-            logger.info("Backup scheduler disabled (ENABLE_BACKUP_EMAILS is set to false)")
-            return
+        enable_emails = os.getenv("ENABLE_BACKUP_EMAILS", "true").lower() not in (
+            "false", "0", "no", "off", "disabled"
+        )
 
         if not acquire_scheduler_leadership():
-            logger.info("Backup scheduler is owned by another worker")
+            logger.info("Persistent scheduler is owned by another worker")
             return
 
         try:
             scheduler = BackgroundScheduler()
-            scheduler.add_job(perform_backup_scheduled, 'interval', hours=24)  # Backup every 24 hours
+            scheduler.add_job(
+                perform_webauthn_challenge_cleanup_scheduled,
+                "interval",
+                minutes=5,
+            )
+            if enable_emails:
+                scheduler.add_job(perform_backup_scheduled, "interval", hours=24)
+            else:
+                logger.info("Scheduled backups disabled (ENABLE_BACKUP_EMAILS is false)")
             scheduler.start()
         except Exception:
             release_scheduler_leadership()
             raise
 
-        logger.info("Backup scheduler started")
+        logger.info("Persistent scheduler started")
 
     except Exception as e:
-        logger.exception(f"Failed to start backup scheduler: {str(e)}")
+        logger.exception(f"Failed to start persistent scheduler: {str(e)}")
