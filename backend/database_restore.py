@@ -485,11 +485,10 @@ def restore_application_database(source_path: Path) -> Path:
         )
         live_admin_credentials = set(live_admin_sign_counts)
         incoming_admin_credentials = _admin_credential_fingerprints(source_path)
-        if live_admin_credentials and live_admin_credentials.isdisjoint(
-            incoming_admin_credentials
-        ):
+        if live_admin_credentials != incoming_admin_credentials:
             raise BackupValidationError(
-                "Database backup would remove all current administrator WebAuthn credentials"
+                "Database backup administrator WebAuthn credentials do not match "
+                "current credentials"
             )
 
         backup_directory = live_path.parent / "restore-backups"

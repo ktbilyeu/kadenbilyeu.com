@@ -2,8 +2,10 @@ import pytest
 import os
 import sys
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from sqlalchemy import create_engine, inspect
 from sqlalchemy.orm import sessionmaker
+from webauthn.helpers import bytes_to_base64url
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
@@ -11,13 +13,15 @@ os.environ['DATABASE_URL'] = 'sqlite:///./test_blog.db'
 
 from database import (
     BlogPostModel, BlogPostCreate, BlogPostUpdate, BlogPostRead,
-    WebAuthnChallengeModel,
+    WebAuthnChallengeModel, WebAuthnCredentialModel,
     func_get_blog_posts, func_create_blog_post, func_get_blog_post,
     func_update_blog_post, func_delete_blog_post, func_increment_view_count,
     func_get_webauthn_challenge, func_store_webauthn_challenge,
+    func_get_webauthn_credential_by_id,
     get_db, SessionLocal
 )
 import database
+import webauthn_auth
 
 
 @pytest.fixture(scope="function")
@@ -59,6 +63,57 @@ class TestBlogPostModel:
 
 
 class TestDatabaseFunctions:
+    def test_webauthn_credential_lookup_requires_expected_user(self, db_session):
+        credential = WebAuthnCredentialModel(
+            credential_id="other-user-credential",
+            public_key=b"other-user-public-key",
+            user_id="other-user",
+        )
+        db_session.add(credential)
+        db_session.commit()
+
+        assert func_get_webauthn_credential_by_id(
+            db_session,
+            credential.credential_id,
+            "admin",
+        ) is None
+        assert func_get_webauthn_credential_by_id(
+            db_session,
+            credential.credential_id,
+            credential.user_id,
+        ) == credential
+
+    def test_webauthn_authentication_rejects_other_user_credential(
+        self,
+        db_session,
+        monkeypatch,
+    ):
+        raw_credential_id = b"other-user-credential"
+        credential = WebAuthnCredentialModel(
+            credential_id=bytes_to_base64url(raw_credential_id),
+            public_key=b"other-user-public-key",
+            user_id="other-user",
+        )
+        db_session.add(credential)
+        db_session.commit()
+
+        monkeypatch.setattr(
+            webauthn_auth,
+            "get_db",
+            lambda: iter((db_session,)),
+        )
+        monkeypatch.setattr(
+            webauthn_auth,
+            "parse_authentication_credential_json",
+            lambda _credential_json: SimpleNamespace(raw_id=raw_credential_id),
+        )
+
+        assert webauthn_auth.verify_webauthn_authentication(
+            {"credential": "{}"},
+            b"challenge",
+            "admin",
+        ) is False
+
     def test_func_create_blog_post(self, db_session):
         blog_post = BlogPostModel(
             title="Test Post",
