@@ -1,3 +1,5 @@
+import asyncio
+import fcntl
 import os
 import shutil
 import sqlite3
@@ -10,6 +12,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
+from fastapi.responses import Response
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from starlette.requests import Request
@@ -28,6 +31,7 @@ os.environ.setdefault("ENVIRONMENT", "testing")
 
 import database
 import database_restore
+import main
 import maintenance
 from auth import create_access_token
 from main import app
@@ -248,12 +252,134 @@ def test_maintenance_window_is_visible_and_serialized(tmp_path, monkeypatch):
 
     with maintenance.maintenance_window():
         assert maintenance.is_maintenance_active()
+        activity_probe = os.open(
+            maintenance.DATABASE_ACTIVITY_LOCK_PATH,
+            os.O_CREAT | os.O_RDWR,
+            0o600,
+        )
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(activity_probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        finally:
+            os.close(activity_probe)
         with pytest.raises(maintenance.MaintenanceBusyError):
             with maintenance.maintenance_window():
                 pass
         assert marker.is_file()
 
     assert not maintenance.is_maintenance_active()
+
+
+def test_busy_activity_times_out_without_publishing_maintenance(tmp_path, monkeypatch):
+    marker = tmp_path / "maintenance"
+    activity_lock = tmp_path / "database.lock"
+    monkeypatch.setattr(maintenance, "MAINTENANCE_MARKER_PATH", marker)
+    monkeypatch.setattr(
+        maintenance,
+        "MAINTENANCE_LOCK_PATH",
+        tmp_path / "maintenance.lock",
+    )
+    monkeypatch.setattr(maintenance, "DATABASE_ACTIVITY_LOCK_PATH", activity_lock)
+    monkeypatch.setattr(maintenance, "MAINTENANCE_DRAIN_TIMEOUT_SECONDS", 0)
+
+    activity_fd = os.open(activity_lock, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(activity_fd, fcntl.LOCK_SH)
+    try:
+        with pytest.raises(
+            maintenance.MaintenanceBusyError,
+            match="did not drain",
+        ):
+            with maintenance.maintenance_window():
+                pass
+        assert not marker.exists()
+    finally:
+        fcntl.flock(activity_fd, fcntl.LOCK_UN)
+        os.close(activity_fd)
+
+    with maintenance.maintenance_window():
+        assert marker.is_file()
+
+
+@pytest.mark.asyncio
+async def test_request_body_is_read_before_database_activity_lock(
+    tmp_path,
+    monkeypatch,
+):
+    activity_lock = tmp_path / "database.lock"
+    monkeypatch.setattr(maintenance, "DATABASE_ACTIVITY_LOCK_PATH", activity_lock)
+    monkeypatch.setattr(main, "REQUEST_BODY_TIMEOUT_SECONDS", 1)
+    monkeypatch.setattr(main, "is_maintenance_active", lambda: False)
+    body = b'{"password":"valid"}'
+
+    async def receive():
+        activity_probe = os.open(activity_lock, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(activity_probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(activity_probe, fcntl.LOCK_UN)
+        finally:
+            os.close(activity_probe)
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/webauthn/register/complete",
+            "headers": [(b"content-type", b"application/json")],
+        },
+        receive,
+    )
+
+    async def call_next(downstream_request):
+        assert await downstream_request.body() == body
+        activity_probe = os.open(activity_lock, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(activity_probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(activity_probe)
+        return Response(status_code=204)
+
+    response = await main.maintenance_middleware(request, call_next)
+
+    assert response.status_code == 204
+
+
+@pytest.mark.asyncio
+async def test_request_body_timeout_never_enters_database_activity(
+    tmp_path,
+    monkeypatch,
+):
+    activity_lock = tmp_path / "database.lock"
+    monkeypatch.setattr(maintenance, "DATABASE_ACTIVITY_LOCK_PATH", activity_lock)
+    monkeypatch.setattr(main, "REQUEST_BODY_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(main, "is_maintenance_active", lambda: False)
+
+    async def receive():
+        await asyncio.Event().wait()
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/webauthn/register/complete",
+            "headers": [(b"content-type", b"application/json")],
+        },
+        receive,
+    )
+
+    async def unexpected_call_next(_request):
+        raise AssertionError("Timed-out request must not reach the application")
+
+    response = await main.maintenance_middleware(request, unexpected_call_next)
+
+    assert response.status_code == 408
+    activity_probe = os.open(activity_lock, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(activity_probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        fcntl.flock(activity_probe, fcntl.LOCK_UN)
+        os.close(activity_probe)
 
 
 def test_stale_maintenance_marker_is_removed(tmp_path, monkeypatch):
