@@ -146,6 +146,17 @@ def _credential_sign_count(path: Path, credential_id: str) -> int:
         return int(row[0])
 
 
+def _admin_credential_ids(path: Path) -> set[str]:
+    with sqlite3.connect(path) as connection:
+        return {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT credential_id FROM webauthn_credentials WHERE user_id = ?",
+                (database_restore.ADMIN_USER,),
+            )
+        }
+
+
 def _title(path: Path) -> str:
     with sqlite3.connect(path) as connection:
         return connection.execute("SELECT title FROM blog_posts").fetchone()[0]
@@ -519,6 +530,55 @@ def test_restore_rejects_admin_credential_lockout_without_touching_live(
     assert _title(live) == "old"
     assert not (tmp_path / "restore-backups").exists()
     assert not (tmp_path / "marker").exists()
+
+
+@pytest.mark.parametrize(
+    ("live_credential_ids", "incoming_credential_ids"),
+    [
+        (
+            ("shared-admin-credential", "current-admin-credential"),
+            ("shared-admin-credential", "removed-admin-credential"),
+        ),
+        ((), ("removed-admin-credential",)),
+    ],
+    ids=["partial-overlap", "no-current-credentials"],
+)
+def test_restore_rejects_stale_admin_credential_membership(
+    tmp_path,
+    monkeypatch,
+    live_credential_ids,
+    incoming_credential_ids,
+):
+    live = tmp_path / "blog.db"
+    incoming = tmp_path / "incoming.db"
+    live_engine = _create_current_database(live, "old")
+    for credential_id in live_credential_ids:
+        _add_admin_credential(live_engine, credential_id)
+
+    incoming_engine = _create_current_database(incoming, "new")
+    for credential_id in incoming_credential_ids:
+        _add_admin_credential(incoming_engine, credential_id)
+    incoming_engine.dispose()
+
+    monkeypatch.setattr(database_restore, "DATABASE_PATH", str(live))
+    monkeypatch.setattr(database, "engine", live_engine)
+    monkeypatch.setattr(maintenance, "MAINTENANCE_MARKER_PATH", tmp_path / "marker")
+    monkeypatch.setattr(maintenance, "MAINTENANCE_LOCK_PATH", tmp_path / "lock")
+    monkeypatch.setattr(
+        maintenance,
+        "DATABASE_ACTIVITY_LOCK_PATH",
+        tmp_path / "database.lock",
+    )
+
+    with pytest.raises(
+        database_restore.BackupValidationError,
+        match="administrator WebAuthn credentials",
+    ):
+        database_restore.restore_application_database(incoming)
+
+    assert _title(live) == "old"
+    assert _admin_credential_ids(live) == set(live_credential_ids)
+    assert not (tmp_path / "restore-backups").exists()
 
 
 @pytest.mark.parametrize(
