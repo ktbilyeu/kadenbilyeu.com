@@ -261,6 +261,36 @@ def test_only_one_worker_starts_the_persistent_backup_scheduler(tmp_path, monkey
     assert process.exitcode == 0
 
 
+def test_challenge_cleanup_is_scheduled_when_backup_email_is_disabled(monkeypatch):
+    jobs = []
+    scheduler_started = False
+
+    class FakeScheduler:
+        def add_job(self, callback, trigger, **schedule):
+            jobs.append((callback, trigger, schedule))
+
+        def start(self):
+            nonlocal scheduler_started
+            scheduler_started = True
+
+    def unexpected_get_envs():
+        raise AssertionError("Disabled backups must not gate challenge cleanup")
+
+    monkeypatch.setenv("ENABLE_BACKUP_EMAILS", "false")
+    monkeypatch.setattr(utils, "get_envs", unexpected_get_envs)
+    monkeypatch.setattr(utils, "acquire_scheduler_leadership", lambda: True)
+    monkeypatch.setattr(utils, "BackgroundScheduler", FakeScheduler)
+
+    utils.start_scheduler()
+
+    assert jobs == [(
+        utils.perform_webauthn_challenge_cleanup_scheduled,
+        "interval",
+        {"minutes": 5},
+    )]
+    assert scheduler_started is True
+
+
 def _force_backup(perform_backup, monkeypatch, *, origin="https://kadenbilyeu.com"):
     if perform_backup is not None:
         monkeypatch.setattr(utils, "perform_backup", perform_backup)

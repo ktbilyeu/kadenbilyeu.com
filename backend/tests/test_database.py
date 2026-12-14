@@ -1,7 +1,8 @@
 import pytest
 import os
 import sys
-from sqlalchemy import create_engine
+from datetime import datetime, timedelta, timezone
+from sqlalchemy import create_engine, inspect
 from sqlalchemy.orm import sessionmaker
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -10,10 +11,13 @@ os.environ['DATABASE_URL'] = 'sqlite:///./test_blog.db'
 
 from database import (
     BlogPostModel, BlogPostCreate, BlogPostUpdate, BlogPostRead,
+    WebAuthnChallengeModel,
     func_get_blog_posts, func_create_blog_post, func_get_blog_post,
     func_update_blog_post, func_delete_blog_post, func_increment_view_count,
+    func_get_webauthn_challenge, func_store_webauthn_challenge,
     get_db, SessionLocal
 )
+import database
 
 
 @pytest.fixture(scope="function")
@@ -163,6 +167,79 @@ class TestDatabaseFunctions:
 
         updated_post = func_get_blog_post(db_session, blog_post.id)
         assert updated_post.view_count == 6
+
+    def test_store_webauthn_challenge_cleans_expired_and_remains_one_time(self, db_session):
+        now = datetime.now(timezone.utc)
+        db_session.add(WebAuthnChallengeModel(
+            challenge_id="expired",
+            challenge="expired-value",
+            purpose="authentication",
+            expires_at=now - timedelta(seconds=1),
+        ))
+        db_session.add(WebAuthnChallengeModel(
+            challenge_id="active-registration",
+            challenge="registration-value",
+            purpose="registration",
+            expires_at=now + timedelta(minutes=5),
+        ))
+        db_session.commit()
+
+        func_store_webauthn_challenge(
+            db_session,
+            "new-authentication",
+            "authentication-value",
+            now + timedelta(minutes=5),
+            "authentication",
+        )
+
+        assert db_session.get(WebAuthnChallengeModel, "expired") is None
+        assert db_session.get(WebAuthnChallengeModel, "active-registration") is not None
+        assert func_get_webauthn_challenge(
+            db_session,
+            "new-authentication",
+            "authentication",
+        ) == "authentication-value"
+        assert db_session.get(WebAuthnChallengeModel, "new-authentication") is None
+
+    def test_store_webauthn_challenge_enforces_purpose_and_global_bounds(
+        self,
+        db_session,
+        monkeypatch,
+    ):
+        monkeypatch.setattr(database, "MAX_WEBAUTHN_CHALLENGES_PER_PURPOSE", 3)
+        monkeypatch.setattr(database, "MAX_WEBAUTHN_CHALLENGES_TOTAL", 4)
+        expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+
+        for purpose in ("authentication", "registration"):
+            for index in range(4):
+                func_store_webauthn_challenge(
+                    db_session,
+                    f"{purpose}-{index}",
+                    f"{purpose}-value-{index}",
+                    expires_at,
+                    purpose,
+                )
+
+        all_challenges = db_session.query(WebAuthnChallengeModel).all()
+        authentication_count = sum(
+            challenge.purpose == "authentication" for challenge in all_challenges
+        )
+        registration_count = sum(
+            challenge.purpose == "registration" for challenge in all_challenges
+        )
+
+        assert len(all_challenges) == 4
+        assert authentication_count <= 3
+        assert registration_count <= 3
+        assert db_session.get(WebAuthnChallengeModel, "registration-3") is not None
+
+    def test_webauthn_challenge_expiration_is_indexed(self, db_session):
+        indexes = inspect(db_session.get_bind()).get_indexes("webauthn_challenges")
+
+        assert any(
+            index["column_names"] == ["expires_at"]
+            for index in indexes
+        )
 
 
 class TestPydanticModels:
