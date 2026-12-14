@@ -2,6 +2,9 @@
 ## Use of this source code is governed by an GNU Affero General Public License v3.0
 ## license that can be found in the LICENSE file.
 
+import asyncio
+import os
+
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -29,6 +32,13 @@ from routes.admin import router as admin_router
 from routes.webauthn import router as webauthn_router
 from routes.terminal import router as terminal_router
 from routes.resume import router as resume_router
+
+
+REQUEST_BODY_TIMEOUT_SECONDS = float(
+    os.getenv("REQUEST_BODY_TIMEOUT_SECONDS", "30")
+)
+_REQUEST_BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -69,6 +79,17 @@ async def maintenance_middleware(request:Request, call_next):
     # These endpoints acquire the database lock only around snapshot work.
     if request.url.path in {"/replace-database", "/force-backup"}:
         return await call_next(request)
+
+    # Finish attacker-paced network reads before holding the database lock.
+    if request.method in _REQUEST_BODY_METHODS:
+        try:
+            async with asyncio.timeout(REQUEST_BODY_TIMEOUT_SECONDS):
+                await request.body()
+        except TimeoutError:
+            return JSONResponse(
+                status_code=408,
+                content={"message": "Request body timed out"},
+            )
 
     try:
         with database_activity_window():
