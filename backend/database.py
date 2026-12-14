@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 
 from pydantic import BaseModel
 
-from sqlalchemy import create_engine, Engine, Column, String, Text, DateTime, inspect, Inspector, Integer, text, LargeBinary, Boolean
+from sqlalchemy import create_engine, Engine, Column, String, Text, DateTime, inspect, Inspector, Integer, text, LargeBinary, Boolean, delete, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import sessionmaker, close_all_sessions, Session
 from sqlalchemy.ext.declarative import declarative_base, DeclarativeMeta
@@ -115,7 +115,11 @@ class WebAuthnChallengeModel(Base):
     challenge = Column(String, nullable=False)
     purpose = Column(String, nullable=False)
     created_at = Column(DateTime, default=datetime.now(timezone.utc))
-    expires_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
+
+
+MAX_WEBAUTHN_CHALLENGES_PER_PURPOSE = 1024
+MAX_WEBAUTHN_CHALLENGES_TOTAL = 2048
 
 class SiteSettingsModel(Base):
     __tablename__ = "site_settings"
@@ -194,6 +198,26 @@ def migrate_database(engine:Engine) -> None:
                     raise
         else:
             logger.debug("purpose column already exists in webauthn_challenges table")
+
+        inspector.clear_cache()
+
+        ## Migration 4 (2026-12-14) Index WebAuthn challenge expiration cleanup
+        challenge_indexes = {
+            index["name"] for index in inspector.get_indexes("webauthn_challenges")
+        }
+        if "ix_webauthn_challenges_expires_at" not in challenge_indexes:
+            logger.info("WebAuthn challenge expiration index not found. Attempting to add it.")
+            with engine.connect() as connection:
+                connection.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_webauthn_challenges_expires_at "
+                        "ON webauthn_challenges (expires_at)"
+                    )
+                )
+                connection.commit()
+            logger.info("Added WebAuthn challenge expiration index")
+        else:
+            logger.debug("WebAuthn challenge expiration index already exists")
 
     except Exception as e:
         logger.exception(f"Error during migration: {str(e)}")
@@ -604,14 +628,66 @@ def func_store_webauthn_challenge(db: Session, challenge_id: str, challenge: str
         expires_at (datetime): When the challenge expires
         purpose (str): The challenge purpose, either registration or authentication
     """
-    db_challenge = WebAuthnChallengeModel(
-        challenge_id=challenge_id,
-        challenge=challenge,
-        purpose=purpose,
-        expires_at=expires_at
+    now = datetime.now(timezone.utc)
+
+    try:
+        # This write starts the SQLite transaction before the cardinality checks,
+        # serializing concurrent workers around cleanup, pruning, and insertion.
+        db.query(WebAuthnChallengeModel).filter(
+            WebAuthnChallengeModel.expires_at <= now
+        ).delete(synchronize_session=False)
+
+        _prune_webauthn_challenges(
+            db,
+            MAX_WEBAUTHN_CHALLENGES_PER_PURPOSE - 1,
+            purpose=purpose,
+        )
+        _prune_webauthn_challenges(
+            db,
+            MAX_WEBAUTHN_CHALLENGES_TOTAL - 1,
+        )
+
+        db.add(WebAuthnChallengeModel(
+            challenge_id=challenge_id,
+            challenge=challenge,
+            purpose=purpose,
+            expires_at=expires_at
+        ))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+
+def _prune_webauthn_challenges(
+    db: Session,
+    maximum_existing: int,
+    purpose: typing.Optional[str] = None,
+) -> int:
+    """Delete the oldest challenges above a pre-insertion cardinality limit."""
+    count_query = db.query(WebAuthnChallengeModel)
+    if purpose is not None:
+        count_query = count_query.filter(WebAuthnChallengeModel.purpose == purpose)
+
+    excess = count_query.count() - maximum_existing
+    if excess <= 0:
+        return 0
+
+    oldest_ids = select(WebAuthnChallengeModel.challenge_id)
+    if purpose is not None:
+        oldest_ids = oldest_ids.where(WebAuthnChallengeModel.purpose == purpose)
+    oldest_ids = oldest_ids.order_by(
+        WebAuthnChallengeModel.created_at.asc(),
+        WebAuthnChallengeModel.challenge_id.asc(),
+    ).limit(excess)
+
+    result = db.execute(
+        delete(WebAuthnChallengeModel).where(
+            WebAuthnChallengeModel.challenge_id.in_(oldest_ids)
+        ),
+        execution_options={"synchronize_session": False},
     )
-    db.add(db_challenge)
-    db.commit()
+    return result.rowcount or 0
 
 def func_get_webauthn_challenge(db: Session, challenge_id: str, purpose: str) -> typing.Optional[str]:
     """
