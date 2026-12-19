@@ -38,12 +38,11 @@ class TestWebAuthnEndpoints:
 
     @patch('routes.webauthn.verify_webauthn_registration')
     @patch('routes.webauthn.get_challenge')
-    def test_register_complete_success(self, mock_get_chal, mock_verify):
+    def test_register_complete_success_without_repeating_password(self, mock_get_chal, mock_verify):
         mock_get_chal.return_value = 'dGVzdA'  # base64url('test')
         mock_verify.return_value = True
         resp = client.post('/webauthn/register/complete', json={
             'challenge_id': 'cid',
-            'password': 'test-webauthn-secret',
             'credential': { 'id': 'id', 'rawId': 'cmF3', 'type': 'public-key', 'response': {} }
         })
         assert resp.status_code == 200
@@ -57,19 +56,34 @@ class TestWebAuthnEndpoints:
         mock_verify.return_value = False
         resp = client.post('/webauthn/register/complete', json={
             'challenge_id': 'cid',
-            'password': 'test-webauthn-secret',
             'credential': { 'id': 'id', 'rawId': 'cmF3', 'type': 'public-key', 'response': {} }
         })
         assert resp.status_code == 400
 
+    @patch('routes.webauthn.verify_webauthn_registration')
     @patch('routes.webauthn.get_challenge')
-    def test_register_complete_requires_password(self, mock_get_chal):
-        resp = client.post('/webauthn/register/complete', json={
-            'challenge_id': 'cid',
-            'credential': { 'id': 'id', 'rawId': 'cmF3', 'type': 'public-key', 'response': {} }
-        })
-        assert resp.status_code == 403
-        mock_get_chal.assert_not_called()
+    def test_register_complete_invalid_challenge_does_not_reveal_password(
+        self,
+        mock_get_chal,
+        mock_verify,
+    ):
+        mock_get_chal.return_value = None
+        responses = []
+
+        for password in ('wrong-secret', 'test-webauthn-secret'):
+            resp = client.post('/webauthn/register/complete', json={
+                'challenge_id': 'unknown-cid',
+                'password': password,
+                'credential': { 'id': 'id', 'rawId': 'cmF3', 'type': 'public-key', 'response': {} }
+            })
+            responses.append((resp.status_code, resp.json()))
+
+        assert responses == [
+            (400, {'detail': 'Invalid or expired challenge'}),
+            (400, {'detail': 'Invalid or expired challenge'}),
+        ]
+        assert mock_get_chal.call_count == 2
+        mock_verify.assert_not_called()
 
     @patch('routes.webauthn.verify_webauthn_registration')
     @patch('routes.webauthn.get_challenge')
@@ -77,7 +91,6 @@ class TestWebAuthnEndpoints:
         mock_get_chal.return_value = None
         resp = client.post('/webauthn/register/complete', json={
             'challenge_id': 'cid',
-            'password': 'test-webauthn-secret',
             'credential': { 'id': 'id', 'rawId': 'cmF3', 'type': 'public-key', 'response': {} }
         })
         assert resp.status_code == 400

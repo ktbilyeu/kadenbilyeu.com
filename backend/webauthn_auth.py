@@ -295,7 +295,11 @@ def verify_webauthn_authentication(credential_data: Dict[str, Any], challenge: b
 
         logger.debug(f"Received credential_id_b64: {credential_id_b64}")
 
-        matching_credential = func_get_webauthn_credential_by_id(db, credential_id_b64)
+        matching_credential = func_get_webauthn_credential_by_id(
+            db,
+            credential_id_b64,
+            user_id,
+        )
 
         if not matching_credential:
             logger.error(f"No matching credential found for {credential_id_b64[:16]}...")
