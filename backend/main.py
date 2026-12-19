@@ -2,9 +2,14 @@
 ## Use of this source code is governed by an GNU Affero General Public License v3.0
 ## license that can be found in the LICENSE file.
 
+import asyncio
+import os
+
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.body_limit import RequestBodyLimitMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -29,6 +34,17 @@ from routes.admin import router as admin_router
 from routes.webauthn import router as webauthn_router
 from routes.terminal import router as terminal_router
 from routes.resume import router as resume_router
+
+
+REQUEST_BODY_TIMEOUT_SECONDS = float(
+    os.getenv("REQUEST_BODY_TIMEOUT_SECONDS", "30")
+)
+REQUEST_BODY_MAX_BYTES = int(os.getenv("REQUEST_BODY_MAX_BYTES", str(2 * 1024 * 1024)))
+if REQUEST_BODY_MAX_BYTES <= 0:
+    raise ValueError("REQUEST_BODY_MAX_BYTES must be positive")
+_REQUEST_BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+_SNAPSHOT_PATHS = frozenset({"/replace-database", "/force-backup"})
+
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -67,8 +83,19 @@ async def maintenance_middleware(request:Request, call_next):
         return maintenance_response()
 
     # These endpoints acquire the database lock only around snapshot work.
-    if request.url.path in {"/replace-database", "/force-backup"}:
+    if request.scope["path"] in _SNAPSHOT_PATHS:
         return await call_next(request)
+
+    # Finish bounded network reads before taking the database lock.
+    if request.method in _REQUEST_BODY_METHODS:
+        try:
+            async with asyncio.timeout(REQUEST_BODY_TIMEOUT_SECONDS):
+                await request.body()
+        except TimeoutError:
+            return JSONResponse(
+                status_code=408,
+                content={"message": "Request body timed out"},
+            )
 
     try:
         with database_activity_window():
@@ -79,6 +106,24 @@ async def maintenance_middleware(request:Request, call_next):
         return maintenance_response()
 
     return response
+
+
+def limit_buffered_requests(app: ASGIApp) -> ASGIApp:
+    limited = RequestBodyLimitMiddleware(app, max_body_size=REQUEST_BODY_MAX_BYTES)
+
+    async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
+        if (scope["type"] == "http" and scope["method"] in _REQUEST_BODY_METHODS
+                and scope["path"] not in _SNAPSHOT_PATHS):
+            await limited(scope, receive, send)
+        else:
+            await app(scope, receive, send)
+
+    return dispatch
+
+
+# Install outside maintenance so the limit covers its initial body read.
+app.add_middleware(limit_buffered_requests)
+
 
 @app.middleware("http")
 async def security_headers_middleware(request:Request, call_next):

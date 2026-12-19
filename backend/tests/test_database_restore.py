@@ -1,3 +1,5 @@
+import asyncio
+import fcntl
 import os
 import shutil
 import sqlite3
@@ -9,7 +11,9 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from httpx import ASGITransport, AsyncClient
+from fastapi.responses import Response
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from starlette.requests import Request
@@ -28,6 +32,7 @@ os.environ.setdefault("ENVIRONMENT", "testing")
 
 import database
 import database_restore
+import main
 import maintenance
 from auth import create_access_token
 from main import app
@@ -259,12 +264,208 @@ def test_maintenance_window_is_visible_and_serialized(tmp_path, monkeypatch):
 
     with maintenance.maintenance_window():
         assert maintenance.is_maintenance_active()
+        activity_probe = os.open(
+            maintenance.DATABASE_ACTIVITY_LOCK_PATH,
+            os.O_CREAT | os.O_RDWR,
+            0o600,
+        )
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(activity_probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        finally:
+            os.close(activity_probe)
         with pytest.raises(maintenance.MaintenanceBusyError):
             with maintenance.maintenance_window():
                 pass
         assert marker.is_file()
 
     assert not maintenance.is_maintenance_active()
+
+
+def test_busy_activity_times_out_without_publishing_maintenance(tmp_path, monkeypatch):
+    marker = tmp_path / "maintenance"
+    activity_lock = tmp_path / "database.lock"
+    monkeypatch.setattr(maintenance, "MAINTENANCE_MARKER_PATH", marker)
+    monkeypatch.setattr(
+        maintenance,
+        "MAINTENANCE_LOCK_PATH",
+        tmp_path / "maintenance.lock",
+    )
+    monkeypatch.setattr(maintenance, "DATABASE_ACTIVITY_LOCK_PATH", activity_lock)
+    monkeypatch.setattr(maintenance, "MAINTENANCE_DRAIN_TIMEOUT_SECONDS", 0)
+
+    activity_fd = os.open(activity_lock, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(activity_fd, fcntl.LOCK_SH)
+    try:
+        with pytest.raises(
+            maintenance.MaintenanceBusyError,
+            match="did not drain",
+        ):
+            with maintenance.maintenance_window():
+                pass
+        assert not marker.exists()
+    finally:
+        fcntl.flock(activity_fd, fcntl.LOCK_UN)
+        os.close(activity_fd)
+
+    with maintenance.maintenance_window():
+        assert marker.is_file()
+
+
+@pytest.mark.asyncio
+async def test_request_body_is_read_before_database_activity_lock(
+    tmp_path,
+    monkeypatch,
+):
+    activity_lock = tmp_path / "database.lock"
+    monkeypatch.setattr(maintenance, "DATABASE_ACTIVITY_LOCK_PATH", activity_lock)
+    monkeypatch.setattr(main, "REQUEST_BODY_TIMEOUT_SECONDS", 1)
+    monkeypatch.setattr(main, "is_maintenance_active", lambda: False)
+    body = b'{"password":"valid"}'
+
+    async def receive():
+        activity_probe = os.open(activity_lock, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(activity_probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(activity_probe, fcntl.LOCK_UN)
+        finally:
+            os.close(activity_probe)
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/webauthn/register/complete",
+            "headers": [(b"content-type", b"application/json")],
+        },
+        receive,
+    )
+
+    async def call_next(downstream_request):
+        assert await downstream_request.body() == body
+        activity_probe = os.open(activity_lock, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(activity_probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(activity_probe)
+        return Response(status_code=204)
+
+    response = await main.maintenance_middleware(request, call_next)
+
+    assert response.status_code == 204
+
+
+@pytest.mark.asyncio
+async def test_request_body_timeout_never_enters_database_activity(
+    tmp_path,
+    monkeypatch,
+):
+    activity_lock = tmp_path / "database.lock"
+    monkeypatch.setattr(maintenance, "DATABASE_ACTIVITY_LOCK_PATH", activity_lock)
+    monkeypatch.setattr(main, "REQUEST_BODY_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(main, "is_maintenance_active", lambda: False)
+
+    async def receive():
+        await asyncio.Event().wait()
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/webauthn/register/complete",
+            "headers": [(b"content-type", b"application/json")],
+        },
+        receive,
+    )
+
+    async def unexpected_call_next(_request):
+        raise AssertionError("Timed-out request must not reach the application")
+
+    response = await main.maintenance_middleware(request, unexpected_call_next)
+
+    assert response.status_code == 408
+    activity_probe = os.open(activity_lock, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(activity_probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        fcntl.flock(activity_probe, fcntl.LOCK_UN)
+        os.close(activity_probe)
+
+
+@pytest.fixture
+def bounded_app(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "REQUEST_BODY_MAX_BYTES", 8)
+    monkeypatch.setattr(main, "REQUEST_BODY_TIMEOUT_SECONDS", 2)
+    monkeypatch.setattr(maintenance, "MAINTENANCE_MARKER_PATH", tmp_path / "marker")
+    monkeypatch.setattr(maintenance, "MAINTENANCE_LOCK_PATH", tmp_path / "maintenance.lock")
+    monkeypatch.setattr(maintenance, "DATABASE_ACTIVITY_LOCK_PATH", tmp_path / "db.lock")
+    test_app = FastAPI()
+    test_app.middleware("http")(main.maintenance_middleware)
+    test_app.add_middleware(main.limit_buffered_requests)
+
+    @test_app.api_route("/example", methods=["POST", "PUT", "PATCH"])
+    async def echo(request: Request):
+        return await request.json()
+
+    @test_app.post("/replace-database")
+    async def snapshot(request: Request):
+        return {"size": sum([len(chunk) async for chunk in request.stream()])}
+
+    return test_app
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH"])
+def test_body_limit_allows_boundary_and_rejects_oversize(bounded_app, method):
+    with TestClient(bounded_app) as http:
+        body = b'{"ok":1}'
+        assert http.request(method, "/example", content=body).json() == {"ok": 1}
+        assert http.request(method, "/example", content=body + b" ").status_code == 413
+
+
+def test_snapshot_keeps_separate_upload_limit(bounded_app):
+    with TestClient(bounded_app) as http:
+        assert http.post("/replace-database", content=b"123456789").json() == {"size": 9}
+
+
+@pytest.mark.asyncio
+async def test_streamed_limit_precedes_database_lock(bounded_app):
+    async def chunks():
+        yield b'{"ok":'
+        yield b'1} '
+
+    async with AsyncClient(transport=ASGITransport(app=bounded_app), base_url="http://test") as http:
+        response = await http.post("/example", content=chunks())
+    assert response.status_code == 413
+    assert not maintenance.DATABASE_ACTIVITY_LOCK_PATH.exists()
+
+
+@pytest.mark.asyncio
+async def test_pending_body_allows_maintenance_and_rechecks_before_dispatch(bounded_app):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def chunks():
+        yield b'{"ok":'
+        started.set()
+        await release.wait()
+        yield b'1}'
+
+    async with AsyncClient(transport=ASGITransport(app=bounded_app), base_url="http://test") as http:
+        pending = asyncio.create_task(http.post("/example", content=chunks()))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1)
+            with maintenance.maintenance_window():
+                release.set()
+                response = await asyncio.wait_for(pending, timeout=1)
+                assert response.status_code == 503
+            assert (await http.post("/example", content=b'{"ok":1}')).status_code == 200
+        finally:
+            release.set()
+            if not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
 
 
 def test_stale_maintenance_marker_is_removed(tmp_path, monkeypatch):
