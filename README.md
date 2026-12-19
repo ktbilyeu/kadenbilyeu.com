@@ -60,6 +60,14 @@ environment before deploying:
 - `TERMINAL_ALLOWED_ORIGINS` and `DATABASE_RESTORE_ALLOWED_ORIGINS`: exact origins permitted to perform these authenticated admin operations.
 - `WEBAUTHN_ALLOWED_ORIGINS`: exact production origins accepted for existing passkeys. The relying-party ID remains `kadenbilyeu.com`.
 
+Ordinary POST, PUT and PATCH requests accept up to 2 MiB by default. Set
+`REQUEST_BODY_MAX_BYTES` to change the limit. A body over the limit returns
+HTTP 413. A read that exceeds `REQUEST_BODY_TIMEOUT_SECONDS` (default 30)
+returns HTTP 408. Database restores stream uploads separately under
+`DATABASE_RESTORE_MAX_UPLOAD_BYTES`. If activity does not drain within
+`MAINTENANCE_DRAIN_TIMEOUT_SECONDS` (default 10), the restore returns HTTP 409
+and can be retried.
+
 Do not commit a deployment's private environment file. `backend/runtime.env` is
 ignored by Git. Origin lists replace defaults; an explicitly empty list permits no origins.
 

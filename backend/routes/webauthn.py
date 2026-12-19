@@ -93,7 +93,7 @@ async def start_webauthn_registration(request: Request):
 @router.post("/webauthn/register/complete")
 async def complete_webauthn_registration(request: Request):
     """
-    Complete WebAuthn registration process.
+    Complete WebAuthn registration using a challenge issued by registration start.
 
     Args:
         request: The request containing credential data
@@ -105,10 +105,6 @@ async def complete_webauthn_registration(request: Request):
         data = await request.json()
         challenge_id = data["challenge_id"]
         credential = data["credential"]
-        password = data.get("password", "")
-
-        if not secrets.compare_digest(password.encode(), WEBAUTHN_REGISTER_SECRET.encode()):
-            raise HTTPException(status_code=403, detail="Invalid registration password")
 
         challenge_b64 = get_challenge(challenge_id, WEBAUTHN_PURPOSE_REGISTRATION)
         if not challenge_b64:

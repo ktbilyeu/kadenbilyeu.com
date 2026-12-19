@@ -11,7 +11,8 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from httpx import ASGITransport, AsyncClient
 from fastapi.responses import Response
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
@@ -148,6 +149,17 @@ def _credential_sign_count(path: Path, credential_id: str) -> int:
         ).fetchone()
         assert row is not None
         return int(row[0])
+
+
+def _admin_credential_ids(path: Path) -> set[str]:
+    with sqlite3.connect(path) as connection:
+        return {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT credential_id FROM webauthn_credentials WHERE user_id = ?",
+                (database_restore.ADMIN_USER,),
+            )
+        }
 
 
 def _title(path: Path) -> str:
@@ -380,6 +392,80 @@ async def test_request_body_timeout_never_enters_database_activity(
     finally:
         fcntl.flock(activity_probe, fcntl.LOCK_UN)
         os.close(activity_probe)
+
+
+@pytest.fixture
+def bounded_app(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "REQUEST_BODY_MAX_BYTES", 8)
+    monkeypatch.setattr(main, "REQUEST_BODY_TIMEOUT_SECONDS", 2)
+    monkeypatch.setattr(maintenance, "MAINTENANCE_MARKER_PATH", tmp_path / "marker")
+    monkeypatch.setattr(maintenance, "MAINTENANCE_LOCK_PATH", tmp_path / "maintenance.lock")
+    monkeypatch.setattr(maintenance, "DATABASE_ACTIVITY_LOCK_PATH", tmp_path / "db.lock")
+    test_app = FastAPI()
+    test_app.middleware("http")(main.maintenance_middleware)
+    test_app.add_middleware(main.limit_buffered_requests)
+
+    @test_app.api_route("/example", methods=["POST", "PUT", "PATCH"])
+    async def echo(request: Request):
+        return await request.json()
+
+    @test_app.post("/replace-database")
+    async def snapshot(request: Request):
+        return {"size": sum([len(chunk) async for chunk in request.stream()])}
+
+    return test_app
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH"])
+def test_body_limit_allows_boundary_and_rejects_oversize(bounded_app, method):
+    with TestClient(bounded_app) as http:
+        body = b'{"ok":1}'
+        assert http.request(method, "/example", content=body).json() == {"ok": 1}
+        assert http.request(method, "/example", content=body + b" ").status_code == 413
+
+
+def test_snapshot_keeps_separate_upload_limit(bounded_app):
+    with TestClient(bounded_app) as http:
+        assert http.post("/replace-database", content=b"123456789").json() == {"size": 9}
+
+
+@pytest.mark.asyncio
+async def test_streamed_limit_precedes_database_lock(bounded_app):
+    async def chunks():
+        yield b'{"ok":'
+        yield b'1} '
+
+    async with AsyncClient(transport=ASGITransport(app=bounded_app), base_url="http://test") as http:
+        response = await http.post("/example", content=chunks())
+    assert response.status_code == 413
+    assert not maintenance.DATABASE_ACTIVITY_LOCK_PATH.exists()
+
+
+@pytest.mark.asyncio
+async def test_pending_body_allows_maintenance_and_rechecks_before_dispatch(bounded_app):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def chunks():
+        yield b'{"ok":'
+        started.set()
+        await release.wait()
+        yield b'1}'
+
+    async with AsyncClient(transport=ASGITransport(app=bounded_app), base_url="http://test") as http:
+        pending = asyncio.create_task(http.post("/example", content=chunks()))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1)
+            with maintenance.maintenance_window():
+                release.set()
+                response = await asyncio.wait_for(pending, timeout=1)
+                assert response.status_code == 503
+            assert (await http.post("/example", content=b'{"ok":1}')).status_code == 200
+        finally:
+            release.set()
+            if not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
 
 
 def test_stale_maintenance_marker_is_removed(tmp_path, monkeypatch):
@@ -645,6 +731,55 @@ def test_restore_rejects_admin_credential_lockout_without_touching_live(
     assert _title(live) == "old"
     assert not (tmp_path / "restore-backups").exists()
     assert not (tmp_path / "marker").exists()
+
+
+@pytest.mark.parametrize(
+    ("live_credential_ids", "incoming_credential_ids"),
+    [
+        (
+            ("shared-admin-credential", "current-admin-credential"),
+            ("shared-admin-credential", "removed-admin-credential"),
+        ),
+        ((), ("removed-admin-credential",)),
+    ],
+    ids=["partial-overlap", "no-current-credentials"],
+)
+def test_restore_rejects_stale_admin_credential_membership(
+    tmp_path,
+    monkeypatch,
+    live_credential_ids,
+    incoming_credential_ids,
+):
+    live = tmp_path / "blog.db"
+    incoming = tmp_path / "incoming.db"
+    live_engine = _create_current_database(live, "old")
+    for credential_id in live_credential_ids:
+        _add_admin_credential(live_engine, credential_id)
+
+    incoming_engine = _create_current_database(incoming, "new")
+    for credential_id in incoming_credential_ids:
+        _add_admin_credential(incoming_engine, credential_id)
+    incoming_engine.dispose()
+
+    monkeypatch.setattr(database_restore, "DATABASE_PATH", str(live))
+    monkeypatch.setattr(database, "engine", live_engine)
+    monkeypatch.setattr(maintenance, "MAINTENANCE_MARKER_PATH", tmp_path / "marker")
+    monkeypatch.setattr(maintenance, "MAINTENANCE_LOCK_PATH", tmp_path / "lock")
+    monkeypatch.setattr(
+        maintenance,
+        "DATABASE_ACTIVITY_LOCK_PATH",
+        tmp_path / "database.lock",
+    )
+
+    with pytest.raises(
+        database_restore.BackupValidationError,
+        match="administrator WebAuthn credentials",
+    ):
+        database_restore.restore_application_database(incoming)
+
+    assert _title(live) == "old"
+    assert _admin_credential_ids(live) == set(live_credential_ids)
+    assert not (tmp_path / "restore-backups").exists()
 
 
 @pytest.mark.parametrize(

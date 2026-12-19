@@ -489,18 +489,26 @@ def func_get_webauthn_credentials(db: Session, user_id: str = "admin") -> typing
     """
     return db.query(WebAuthnCredentialModel).filter(WebAuthnCredentialModel.user_id == user_id).all()
 
-def func_get_webauthn_credential_by_id(db: Session, credential_id: str) -> typing.Optional[WebAuthnCredentialModel]:
+def func_get_webauthn_credential_by_id(
+    db: Session,
+    credential_id: str,
+    user_id: str,
+) -> typing.Optional[WebAuthnCredentialModel]:
     """
     Get a WebAuthn credential by its credential ID.
 
     Args:
     db (Session): The SQLAlchemy session
     credential_id (str): The credential ID
+    user_id (str): The user that must own the credential
 
     Returns:
     typing.Optional[WebAuthnCredentialModel]: The credential or None
     """
-    return db.query(WebAuthnCredentialModel).filter(WebAuthnCredentialModel.credential_id == credential_id).first()
+    return db.query(WebAuthnCredentialModel).filter(
+        WebAuthnCredentialModel.credential_id == credential_id,
+        WebAuthnCredentialModel.user_id == user_id,
+    ).first()
 
 def func_update_webauthn_credential_sign_count(db: Session, credential_id: str, new_sign_count: int):
     """
