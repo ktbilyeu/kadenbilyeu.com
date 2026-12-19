@@ -5,6 +5,7 @@
 import fcntl
 import logging
 import os
+import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Iterator
@@ -30,6 +31,10 @@ SCHEDULER_LEADER_LOCK_PATH = Path(
         "/tmp/kadenbilyeu-backup-scheduler.lock",
     )
 )
+MAINTENANCE_DRAIN_TIMEOUT_SECONDS = float(
+    os.getenv("MAINTENANCE_DRAIN_TIMEOUT_SECONDS", "10")
+)
+_MAINTENANCE_DRAIN_RETRY_SECONDS = 0.05
 _scheduler_leader_fd: int | None = None
 
 
@@ -123,9 +128,25 @@ def release_scheduler_leadership() -> None:
     _scheduler_leader_fd = None
 
 
+def _acquire_database_exclusive_lock(lock_fd: int) -> None:
+    """Wait a bounded time for active database work to finish."""
+    deadline = time.monotonic() + max(0.0, MAINTENANCE_DRAIN_TIMEOUT_SECONDS)
+    while True:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError as exc:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise MaintenanceBusyError(
+                    "Database activity did not drain before the maintenance deadline"
+                ) from exc
+            time.sleep(min(_MAINTENANCE_DRAIN_RETRY_SECONDS, remaining))
+
+
 @contextmanager
 def maintenance_window() -> Iterator[None]:
-    """Advertise maintenance mode and serialize destructive work across workers."""
+    """Drain database activity, then advertise and serialize destructive work."""
     lock_fd = os.open(MAINTENANCE_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
     marker_fd = None
     owns_marker = False
@@ -135,6 +156,13 @@ def maintenance_window() -> Iterator[None]:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise MaintenanceBusyError("Maintenance is already in progress") from exc
+
+        activity_fd = os.open(
+            DATABASE_ACTIVITY_LOCK_PATH,
+            os.O_CREAT | os.O_RDWR,
+            0o600,
+        )
+        _acquire_database_exclusive_lock(activity_fd)
 
         marker_fd = os.open(
             MAINTENANCE_MARKER_PATH,
@@ -146,13 +174,6 @@ def maintenance_window() -> Iterator[None]:
         os.fsync(marker_fd)
         os.close(marker_fd)
         marker_fd = None
-
-        activity_fd = os.open(
-            DATABASE_ACTIVITY_LOCK_PATH,
-            os.O_CREAT | os.O_RDWR,
-            0o600,
-        )
-        fcntl.flock(activity_fd, fcntl.LOCK_EX)
         yield
     finally:
         if marker_fd is not None:
