@@ -41,6 +41,7 @@ backend/database/blog.db
 blog.db
 .venv/
 
-## Runtime-only résumé; never commit the PDF.
+## Private resume
 /backend/assets/*.pdf
 /backend/database/resume.pdf
+/frontend/src/assets/pdfs/*.pdf
