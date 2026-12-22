@@ -4,6 +4,7 @@
 
 ## maintain allman bracket style for consistency
 
+import os
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -15,7 +16,10 @@ from database import func_get_site_settings, get_db
 router = APIRouter()
 
 RESUME_FILENAME = "Kaden_Truett_Bilyeu_Resume_July_2025.pdf"
-RESUME_PATH = Path(__file__).resolve().parent.parent / "assets" / RESUME_FILENAME
+DEFAULT_RESUME_PATH = Path(__file__).resolve().parent.parent / "database" / "resume.pdf"
+
+def get_resume_path() -> Path:
+    return Path(os.getenv("RESUME_PDF_PATH") or DEFAULT_RESUME_PATH)
 
 @router.get("/resume.pdf")
 async def read_resume(db:Session = Depends(get_db)) -> FileResponse:
@@ -23,17 +27,12 @@ async def read_resume(db:Session = Depends(get_db)) -> FileResponse:
     Serve the resume only when minimal mode is disabled.
     """
 
-    site_settings = func_get_site_settings(db)
-
-    if site_settings.minimal_mode:
-        raise HTTPException(status_code=404, detail="Resume not found")
-
-    if not RESUME_PATH.is_file():
+    resume_path = get_resume_path()
+    if func_get_site_settings(db).minimal_mode or not resume_path.is_file():
         raise HTTPException(status_code=404, detail="Resume not found")
 
     return FileResponse(
-        path=RESUME_PATH,
+        path=resume_path,
         media_type="application/pdf",
         filename=RESUME_FILENAME,
-        headers={"Cache-Control": "no-store, no-cache, must-revalidate"}
     )

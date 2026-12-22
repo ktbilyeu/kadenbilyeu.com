@@ -1,0 +1,3 @@
+backend/assets/*.pdf
+backend/database/resume.pdf
+frontend/src/assets/pdfs/*.pdf

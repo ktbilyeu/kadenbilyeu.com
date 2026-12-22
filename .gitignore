@@ -40,3 +40,8 @@ backend/database/blog.db
 .claude/*
 blog.db
 .venv/
+
+## Private resume
+/backend/assets/*.pdf
+/backend/database/resume.pdf
+/frontend/src/assets/pdfs/*.pdf

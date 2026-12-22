@@ -76,6 +76,12 @@ page while minimal mode is enabled or settings are unavailable, and never recove
 hidden blog links from a previous sitemap. `SITEMAP_SETTINGS_API` and `SITEMAP_API`
 can point to a test backend when building locally. A build does not change the saved setting.
 
+#### Resume
+
+Before deploying, copy the PDF to `resume.pdf` in the persistent database volume (`/app/database/resume.pdf`) and make it readable by the backend user. Alternatively, mount a private file and set `RESUME_PDF_PATH` to its container path.
+
+Do not commit the PDF or include it in the Docker image. `/resume.pdf` returns 404 when minimal mode is enabled or the file is missing.
+
 #### To test the dockerfile locally
 1. docker build -t kadenbilyeu.com -f build.dockerfile .
 2. docker run -p 8000:8000 kadenbilyeu.com

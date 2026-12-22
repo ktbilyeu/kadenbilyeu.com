@@ -1,5 +1,8 @@
 import os
 import sys
+from pathlib import Path
+
+import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -107,21 +110,43 @@ class TestResumeEndpoint:
     def teardown_method(self):
         set_minimal_mode(False)
 
-    def test_get_resume_when_minimal_mode_disabled(self):
+    @pytest.fixture
+    def resume(self, tmp_path, monkeypatch):
+        resume = tmp_path / "resume.pdf"
+        resume.write_bytes(b"%PDF-1.4\n% synthetic test fixture\n")
+        monkeypatch.setenv("RESUME_PDF_PATH", str(resume))
+        return resume
+
+    def test_get_resume_when_minimal_mode_disabled(self, resume):
         set_minimal_mode(False)
 
         response = client.get("/resume.pdf")
 
         assert response.status_code == 200
         assert response.headers["content-type"] == "application/pdf"
-        assert response.content.startswith(b"%PDF")
+        assert response.content == resume.read_bytes()
+        assert "no-store" in response.headers["cache-control"]
+        assert "attachment;" in response.headers["content-disposition"]
 
-    def test_get_resume_not_found_when_minimal_mode_enabled(self):
+    @pytest.mark.parametrize("headers", [{}, {"Range": "bytes=0-7"}])
+    def test_get_resume_not_found_when_minimal_mode_enabled(self, resume, headers):
         set_minimal_mode(True)
-
-        response = client.get("/resume.pdf")
-
+        response = client.get("/resume.pdf", headers=headers)
         assert response.status_code == 404
+        assert not response.content.startswith(b"%PDF")
+        assert "no-store" in response.headers["cache-control"]
+
+    def test_get_resume_not_found_when_file_missing(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("RESUME_PDF_PATH", str(tmp_path / "absent.pdf"))
+        set_minimal_mode(False)
+        response = client.get("/resume.pdf")
+        assert response.status_code == 404
+        assert "no-store" in response.headers["cache-control"]
+
+    def test_default_resume_path_uses_runtime_volume(self, monkeypatch):
+        from routes.resume import get_resume_path
+        monkeypatch.delenv("RESUME_PDF_PATH", raising=False)
+        assert get_resume_path() == Path(__file__).resolve().parents[1] / "database" / "resume.pdf"
 
 
 class TestAdminEndpoints:
