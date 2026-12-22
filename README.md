@@ -76,27 +76,11 @@ page while minimal mode is enabled or settings are unavailable, and never recove
 hidden blog links from a previous sitemap. `SITEMAP_SETTINGS_API` and `SITEMAP_API`
 can point to a test backend when building locally. A build does not change the saved setting.
 
-#### Runtime résumé
+#### Resume
 
-The PDF is deliberately not tracked in Git or copied into the backend image.
-The existing `/resume.pdf` endpoint serves a runtime file only when minimal mode
-is disabled, and returns 404 if the file is missing or minimal mode is enabled.
+Before deploying, copy the PDF to `resume.pdf` in the persistent database volume (`/app/database/resume.pdf`) and make it readable by the backend user. Alternatively, mount a private file and set `RESUME_PDF_PATH` to its container path.
 
-Before replacing an existing backend container, preserve the current PDF
-outside the repository. Place it at `resume.pdf` in the existing persistent
-database volume (container path `/app/database/resume.pdf`), readable by the
-backend's configured UID/GID (defaults to 10001). For example, on the deployment
-host, copy it from the running **old** container to a private directory, then
-copy it into that volume before redeploying. Alternatively, bind-mount the
-private file read-only at a directory outside the build context and set
-`RESUME_PDF_PATH` to its absolute container path. Never add the file to a
-public repository or container image. Local development can set the same
-environment variable to a private file outside the checkout.
-
-After deployment, check that `GET /resume.pdf` returns 404 in minimal mode.
-When deliberately disabling minimal mode, verify that the same URL returns
-the intended PDF attachment and a no-store cache policy. Do not disable minimal
-mode on a live site merely to test it.
+Do not commit the PDF or include it in the Docker image. `/resume.pdf` returns 404 when minimal mode is enabled or the file is missing.
 
 #### To test the dockerfile locally
 1. docker build -t kadenbilyeu.com -f build.dockerfile .
