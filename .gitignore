@@ -40,3 +40,7 @@ backend/database/blog.db
 .claude/*
 blog.db
 .venv/
+
+## Runtime-only résumé; never commit the PDF.
+/backend/assets/*.pdf
+/backend/database/resume.pdf
