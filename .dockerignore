@@ -1,0 +1,3 @@
+## Runtime-only résumé; supply via a volume or read-only mount.
+backend/assets/*.pdf
+backend/database/resume.pdf
